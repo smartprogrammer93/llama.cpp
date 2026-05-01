@@ -477,6 +477,13 @@ task_params server_task::params_from_json_cmpl(
 
     // Parse reasoning budget sampler parameters
     {
+        // Inherit soft taper params from server-startup defaults; the request
+        // body cannot override them in v1 (taper is operator-controlled).
+        params.sampling.reasoning_budget_soft_threshold = defaults.sampling.reasoning_budget_soft_threshold;
+        params.sampling.reasoning_budget_soft_bias_max  = defaults.sampling.reasoning_budget_soft_bias_max;
+        params.sampling.reasoning_budget_soft_floor     = defaults.sampling.reasoning_budget_soft_floor;
+        params.sampling.reasoning_budget_soft_exponent  = defaults.sampling.reasoning_budget_soft_exponent;
+        params.sampling.reasoning_budget_soft_tokens    = defaults.sampling.reasoning_budget_soft_tokens;
         const int32_t budget = json_value(data, "reasoning_budget_tokens", (int32_t) -1);
         const auto start_tag = json_value(data, "reasoning_budget_start_tag", std::string());
         const auto end_tag   = json_value(data, "reasoning_budget_end_tag", std::string());

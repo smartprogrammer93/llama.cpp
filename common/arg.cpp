@@ -3113,6 +3113,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_MESSAGE"));
     add_opt(common_arg(
+        {"--reasoning-budget-soft-threshold"}, "FLOAT",
+        "fraction of reasoning budget at which a soft taper begins boosting the end-tag logit, encouraging the model to wrap up before the hard cap fires. 0 disables. Combine with --reasoning-budget-soft-bias. (default: 0.0)",
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (v < 0.0f || v >= 1.0f) { throw std::invalid_argument("--reasoning-budget-soft-threshold must be in [0, 1)"); }
+            params.sampling.reasoning_budget_soft_threshold = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_SOFT_THRESHOLD"));
+    add_opt(common_arg(
+        {"--reasoning-budget-soft-bias"}, "FLOAT",
+        "max logit bonus applied to the end-tag (typically </think>) at the hard cap. Bias scales linearly from 0 at the soft threshold to this value just before the cap. 0 disables. (default: 0.0)",
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (v < 0.0f) { throw std::invalid_argument("--reasoning-budget-soft-bias must be >= 0"); }
+            params.sampling.reasoning_budget_soft_bias_max = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_SOFT_BIAS"));
+    add_opt(common_arg(
+        {"--reasoning-budget-soft-floor"}, "FLOAT",
+        "floor bias applied to the end-tag the moment the soft threshold is crossed (kick-start). Bias then curves up to --reasoning-budget-soft-bias by the hard cap. 0 = ramp from zero (legacy behavior). (default: 0.0)",
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (v < 0.0f) { throw std::invalid_argument("--reasoning-budget-soft-floor must be >= 0"); }
+            params.sampling.reasoning_budget_soft_floor = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_SOFT_FLOOR"));
+    add_opt(common_arg(
+        {"--reasoning-budget-soft-exponent"}, "FLOAT",
+        "curve exponent for the soft taper. 1 = linear ramp from floor to bias. >1 = concave (gentle early, steep near cap). <1 = convex (steep early, flat near cap). (default: 1.0)",
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (v <= 0.0f) { throw std::invalid_argument("--reasoning-budget-soft-exponent must be > 0"); }
+            params.sampling.reasoning_budget_soft_exponent = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_SOFT_EXPONENT"));
+    add_opt(common_arg(
+        {"--reasoning-budget-soft-tokens"}, "N",
+        "ramp reference for the soft taper (tokens). The taper computes used_fraction = tokens_consumed / N and bias = soft_floor + (soft_bias_max - soft_floor) * (max(0,(used_fraction - soft_threshold)/(1 - soft_threshold)))^soft_exponent. 0 = fall back to --reasoning-budget. Useful when you want a soft nudge without engaging the hard cap. (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) { throw std::invalid_argument("--reasoning-budget-soft-tokens must be >= 0"); }
+            params.sampling.reasoning_budget_soft_tokens = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_SOFT_TOKENS"));
+    add_opt(common_arg(
         {"--chat-template"}, "JINJA_TEMPLATE",
         string_format(
             "set custom jinja chat template (default: template taken from model's metadata)\n"
