@@ -277,6 +277,11 @@ struct common_params_sampling {
     std::vector<llama_token> reasoning_budget_end;             // end tag token sequence
     std::vector<llama_token> reasoning_budget_forced;          // forced sequence (message + end tag)
     std::string              reasoning_budget_message;         // message injected before end tag when budget exhausted
+    float                    reasoning_budget_soft_threshold = 0.0f;  // 0 = disabled
+    float                    reasoning_budget_soft_bias_max  = 0.0f;  // 0 = disabled (max bias at hard cap)
+    float                    reasoning_budget_soft_floor     = 0.0f;  // bias at threshold (kick-start; 0 = ramp from zero)
+    float                    reasoning_budget_soft_exponent  = 1.0f;  // curve power; 1 = linear, 2 = quadratic (gentle then steep)
+    int32_t                  reasoning_budget_soft_tokens    = 0;     // independent ramp reference; 0 = use the hard-cap budget
 
     bool backend_sampling = false;
 

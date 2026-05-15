@@ -50,6 +50,17 @@ struct common_reasoning_budget_ctx {
 
     // for forcing
     size_t force_pos;         // next position in forced_tokens to force
+
+    // soft taper: while COUNTING, when used_fraction >= soft_threshold,
+    // add a logit bonus to end_matcher.tokens[end_matcher.pos]:
+    //   scale = (used_fraction - soft_threshold) / (1 - soft_threshold)
+    //   bias  = soft_floor + (soft_bias_max - soft_floor) * scale^soft_exponent
+    // Activates when soft_threshold > 0 and soft_bias_max > 0. Disabled by default.
+    float soft_threshold;
+    float soft_bias_max;
+    float soft_floor;
+    float soft_exponent;
+    int32_t soft_tokens;  // 0 = use ctx->budget
 };
 
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
@@ -122,11 +133,16 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             }
             break;
         case REASONING_BUDGET_DONE:
+        {
             // Re-arm on a new start tag: some models emit multiple <think> blocks
-            // per response, and each should get a fresh budget window.
+            // per response, and each should get a fresh budget window. Also fixes
+            // the multi-turn case where prefill processing of a prior turn's
+            // <think>...</think> would walk us to DONE before this turn's
+            // generation begins.
             if (ctx->start_matcher.advance(token)) {
                 ctx->state = REASONING_BUDGET_COUNTING;
                 ctx->remaining = ctx->budget;
+                ctx->force_pos = 0;
                 ctx->end_matcher.reset();
                 LOG_INF("reasoning-budget: re-activated on new start tag, budget=%d tokens\n", ctx->budget);
 
@@ -137,11 +153,47 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                 }
             }
             break;
+        }
     }
 }
 
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+
+    // Soft taper: while COUNTING, encourage the natural end-tag once the
+    // model has consumed `soft_threshold` of its budget. Bias =
+    //   soft_floor + (soft_bias_max - soft_floor) * scale^soft_exponent
+    // where scale ramps from 0 at the threshold to 1 at the hard cap. With
+    // soft_floor > 0 the model gets an immediate kick-start at the threshold;
+    // soft_exponent > 1 makes the curve concave (gentle early, steep near
+    // the cap) so the model has runway to wrap up gracefully.
+    if (ctx->state == REASONING_BUDGET_COUNTING &&
+            ctx->soft_threshold > 0.0f && ctx->soft_bias_max > 0.0f &&
+            !ctx->end_matcher.tokens.empty() && ctx->budget > 0) {
+        // Soft taper ramp reference: prefer soft_tokens (independent of the
+        // hard-cap budget) when set, otherwise fall back to budget.
+        const int32_t soft_ref = ctx->soft_tokens > 0 ? ctx->soft_tokens : ctx->budget;
+        const int32_t consumed = ctx->budget - ctx->remaining;
+        const float used_fraction = (float) consumed / (float) soft_ref;
+        if (used_fraction >= ctx->soft_threshold && ctx->soft_threshold < 1.0f) {
+            float scale = (used_fraction - ctx->soft_threshold) /
+                          (1.0f - ctx->soft_threshold);
+            if (scale > 1.0f) scale = 1.0f;  // clamp past soft_tokens (defensive)
+            const float curved = (ctx->soft_exponent == 1.0f)
+                                 ? scale
+                                 : powf(scale, ctx->soft_exponent);
+            const float bias = ctx->soft_floor +
+                               (ctx->soft_bias_max - ctx->soft_floor) * curved;
+            const llama_token target =
+                ctx->end_matcher.tokens[ctx->end_matcher.pos % ctx->end_matcher.tokens.size()];
+            for (size_t i = 0; i < cur_p->size; i++) {
+                if (cur_p->data[i].id == target) {
+                    cur_p->data[i].logit += bias;
+                    break;
+                }
+            }
+        }
+    }
 
     if (ctx->state != REASONING_BUDGET_FORCING) {
         // passthrough — don't modify logits
@@ -175,7 +227,9 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
 static struct llama_sampler * common_reasoning_budget_init_state(
         const struct llama_vocab * vocab, const std::vector<llama_token> & start_tokens,
         const std::vector<llama_token> & end_tokens, const std::vector<llama_token> & forced_tokens,
-        int32_t budget, common_reasoning_budget_state initial_state);
+        int32_t budget, common_reasoning_budget_state initial_state,
+        float soft_threshold, float soft_bias_max,
+        float soft_floor, float soft_exponent, int32_t soft_tokens);
 
 static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl) {
     const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
@@ -185,7 +239,12 @@ static struct llama_sampler * common_reasoning_budget_clone(const struct llama_s
         ctx->end_matcher.tokens,
         ctx->forced_tokens,
         ctx->budget,
-        ctx->state);
+        ctx->state,
+        ctx->soft_threshold,
+        ctx->soft_bias_max,
+        ctx->soft_floor,
+        ctx->soft_exponent,
+        ctx->soft_tokens);
 }
 
 static void common_reasoning_budget_free(struct llama_sampler * smpl) {
@@ -211,7 +270,12 @@ static struct llama_sampler * common_reasoning_budget_init_state(
         const std::vector<llama_token>       & end_tokens,
         const std::vector<llama_token>       & forced_tokens,
         int32_t                                budget,
-        common_reasoning_budget_state          initial_state) {
+        common_reasoning_budget_state          initial_state,
+        float                                  soft_threshold,
+        float                                  soft_bias_max,
+        float                                  soft_floor,
+        float                                  soft_exponent,
+        int32_t                                soft_tokens) {
     // promote COUNTING with budget <= 0 to FORCING
     if (initial_state == REASONING_BUDGET_COUNTING && budget <= 0) {
         initial_state = REASONING_BUDGET_FORCING;
@@ -220,14 +284,19 @@ static struct llama_sampler * common_reasoning_budget_init_state(
     return llama_sampler_init(
         /* .iface = */ &common_reasoning_budget_i,
         /* .ctx   = */ new common_reasoning_budget_ctx {
-            /* .vocab         = */ vocab,
-            /* .start_matcher = */ { start_tokens, 0 },
-            /* .end_matcher   = */ { end_tokens, 0 },
-            /* .forced_tokens = */ forced_tokens,
-            /* .budget        = */ budget,
-            /* .remaining     = */ budget,
-            /* .state         = */ initial_state,
-            /* .force_pos     = */ 0,
+            /* .vocab          = */ vocab,
+            /* .start_matcher  = */ { start_tokens, 0 },
+            /* .end_matcher    = */ { end_tokens, 0 },
+            /* .forced_tokens  = */ forced_tokens,
+            /* .budget         = */ budget,
+            /* .remaining      = */ budget,
+            /* .state          = */ initial_state,
+            /* .force_pos      = */ 0,
+            /* .soft_threshold = */ soft_threshold,
+            /* .soft_bias_max  = */ soft_bias_max,
+            /* .soft_floor     = */ soft_floor,
+            /* .soft_exponent  = */ soft_exponent,
+            /* .soft_tokens    = */ soft_tokens,
         }
     );
 }
@@ -238,8 +307,14 @@ struct llama_sampler * common_reasoning_budget_init(
         const std::vector<llama_token> & end_tokens,
         const std::vector<llama_token> & forced_tokens,
         int32_t                          budget,
-        common_reasoning_budget_state    initial_state) {
-    return common_reasoning_budget_init_state(vocab, start_tokens, end_tokens, forced_tokens, budget, initial_state);
+        common_reasoning_budget_state    initial_state,
+        float                            soft_threshold,
+        float                            soft_bias_max,
+        float                            soft_floor,
+        float                            soft_exponent,
+        int32_t                          soft_tokens) {
+    return common_reasoning_budget_init_state(vocab, start_tokens, end_tokens, forced_tokens,
+        budget, initial_state, soft_threshold, soft_bias_max, soft_floor, soft_exponent, soft_tokens);
 }
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl) {
